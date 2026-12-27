@@ -20,7 +20,7 @@ class DeveloperAccessApiClient {
   })  : baseUrl = baseUrl ??
             const String.fromEnvironment(
               'RESEARCH_OS_DEVELOPER_API_BASE_URL',
-              defaultValue: 'https://phakphumwir.tail4b06c9.ts.net',
+              defaultValue: 'http://127.0.0.1:8787',
             ),
         _client = client ?? http.Client();
 
@@ -47,6 +47,34 @@ class DeveloperAccessApiClient {
         if (status != null && status.trim().isNotEmpty) 'status': status.trim(),
       },
     );
+    return _request(() => _client.get(uri, headers: _headers()));
+  }
+
+  Future<Map<String, dynamic>> getGithubRepos() =>
+      _get('/v2/developer/gh/repos');
+
+  Future<Map<String, dynamic>> getGithubContents(String repo,
+      {String path = ''}) async {
+    final uri = _uri('/v2/developer/gh/contents').replace(
+        queryParameters: <String, String>{'repo': repo, 'path': path});
+    return _request(() => _client.get(uri, headers: _headers()));
+  }
+
+  Future<Map<String, dynamic>> readGithubFile(String repo, String path) async {
+    final uri = _uri('/v2/developer/gh/file').replace(
+        queryParameters: <String, String>{'repo': repo, 'path': path});
+    return _request(() => _client.get(uri, headers: _headers()));
+  }
+
+  Future<Map<String, dynamic>> listLocal({String path = ''}) async {
+    final uri = _uri('/v2/developer/local/list')
+        .replace(queryParameters: <String, String>{'path': path});
+    return _request(() => _client.get(uri, headers: _headers()));
+  }
+
+  Future<Map<String, dynamic>> readLocal(String path) async {
+    final uri = _uri('/v2/developer/local/read')
+        .replace(queryParameters: <String, String>{'path': path});
     return _request(() => _client.get(uri, headers: _headers()));
   }
 

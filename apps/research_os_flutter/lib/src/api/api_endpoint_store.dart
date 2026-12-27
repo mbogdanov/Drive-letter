@@ -1,4 +1,4 @@
-import 'package:shared_preferences/shared_preferences.dart';
+﻿import 'package:shared_preferences/shared_preferences.dart';
 
 class ApiEndpointStore {
   ApiEndpointStore._();
@@ -33,7 +33,7 @@ class ApiEndpointStore {
 
   static const buildDefault = String.fromEnvironment(
     'RESEARCH_OS_API_BASE_URL',
-    defaultValue: tailscaleDefault,
+    defaultValue: localDefault,
   );
 
   static const port1BuildDefault = String.fromEnvironment(
@@ -121,9 +121,9 @@ class ApiEndpointStore {
     // Preserve custom and Local choices, but migrate a previously saved
     // hosted Render default to the supported Tailscale Serve endpoint.
     final savedUri = Uri.tryParse(normalized);
-    if (normalized == 'http://127.0.0.1:8790' ||
+    if (normalized == 'http://127.0.0.1:8790' || normalized == tailscaleDefault ||
         (savedUri != null && savedUri.host.toLowerCase().endsWith('.onrender.com'))) {
-      final migrated = normalize(tailscaleDefault);
+      final migrated = normalize(localDefault);
       await prefs.setString(_storageKey, migrated);
       return migrated;
     }
@@ -158,3 +158,4 @@ class ApiEndpointStore {
     return normalized;
   }
 }
+
