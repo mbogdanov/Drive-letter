@@ -20,7 +20,7 @@ class DeveloperAccessApiClient {
   })  : baseUrl = baseUrl ??
             const String.fromEnvironment(
               'RESEARCH_OS_DEVELOPER_API_BASE_URL',
-              defaultValue: 'http://127.0.0.1:8787',
+              defaultValue: 'https://phakphumwir.tail4b06c9.ts.net',
             ),
         _client = client ?? http.Client();
 

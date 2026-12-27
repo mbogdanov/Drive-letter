@@ -329,7 +329,7 @@ class _DeveloperAccessPageState extends State<DeveloperAccessPage> {
                                           );
                                   }),
                                   const SizedBox(height: 28),
-                                  Text('คำขอที่รอการอนุมัติ (${_requests.length})',
+                                  Text('คำขอที่รออนุมัติ (${_requests.length})',
                                       style: Theme.of(context).textTheme.titleLarge),
                                   const SizedBox(height: 10),
                                   if (_requests.isEmpty)
@@ -393,12 +393,12 @@ class _DeveloperAccessPageState extends State<DeveloperAccessPage> {
                 .map((r) => PopupMenuItem(value: r, child: Text(r)))
                 .toList(),
             child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Text(_repo, style: const TextStyle(fontWeight: FontWeight.bold)),
+              ConstrainedBox(constraints: const BoxConstraints(maxWidth: 150), child: Text(_repo, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold))),
               const Icon(Icons.arrow_drop_down),
             ]),
           ),
-          const Spacer(),
-          SizedBox(
+          const SizedBox(width: 12),
+          Expanded(child: Align(alignment: Alignment.centerRight, child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 230), child: SizedBox(
             width: 230,
             child: TextField(
               controller: _search,
@@ -410,7 +410,7 @@ class _DeveloperAccessPageState extends State<DeveloperAccessPage> {
                   border: OutlineInputBorder(
                       borderRadius: BorderRadius.circular(6))),
             ),
-          ),
+          )))),
           _iconBtn(Icons.terminal, 'Terminal',
               () => setState(() { _tab = 3; _logs.add('\$ terminal opened'); })),
           _iconBtn(Icons.smart_toy_outlined, 'Agent',
@@ -456,7 +456,7 @@ class _DeveloperAccessPageState extends State<DeveloperAccessPage> {
     return Container(
       decoration: const BoxDecoration(
           border: Border(bottom: BorderSide(color: Color(0xFFD1D9E0)))),
-      child: Row(children: [
+      child: Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
         for (var i = 0; i < tabs.length; i++)
           InkWell(
             onTap: () => setState(() => _tab = i),
@@ -484,7 +484,6 @@ class _DeveloperAccessPageState extends State<DeveloperAccessPage> {
               ]),
             ),
           ),
-        const Spacer(),
         PopupMenuButton<String>(
           onSelected: _snack,
           itemBuilder: (_) =>
@@ -500,14 +499,13 @@ class _DeveloperAccessPageState extends State<DeveloperAccessPage> {
 
   Widget _repoHeader() =>
       Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
+        Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
           const Icon(Icons.grid_view, color: Color(0xFF8250DF)),
           const SizedBox(width: 8),
           Text(_repo.split('/').last,
               style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w600)),
           const SizedBox(width: 8),
           const Chip(label: Text('Public'), visualDensity: VisualDensity.compact),
-          const Spacer(),
           OutlinedButton.icon(
               onPressed: () => setState(() => _pinned = !_pinned),
               icon: Icon(_pinned ? Icons.push_pin : Icons.push_pin_outlined,
@@ -536,7 +534,7 @@ class _DeveloperAccessPageState extends State<DeveloperAccessPage> {
 
   Widget _left() =>
       Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
+        Wrap(crossAxisAlignment: WrapCrossAlignment.center, children: [
           DropdownButton<String>(
             value: _branch,
             items: ['main', 'develop', 'fix/developer-access']
@@ -549,7 +547,6 @@ class _DeveloperAccessPageState extends State<DeveloperAccessPage> {
               child: const Text('⑂ Branches')),
           TextButton(
               onPressed: () => _snack('Tags'), child: const Text('🏷 Tags')),
-          const Spacer(),
           OutlinedButton(
               onPressed: () => _snack('Go to file: ใช้ Filter files ใน Code Tool ด้านล่าง'),
               child: const Text('Go to file')),
@@ -1078,7 +1075,7 @@ class _SignedOutState extends StatelessWidget {
               children: <Widget>[
                 const Icon(Icons.lock_person_outlined, size: 48),
                 const SizedBox(height: 12),
-                const Text('ต้องล็อกอินในฐานะเจ้าของไฟล์',
+                const Text('ต้องลงชื่อเข้าใช้ในฐานะเจ้าของไฟล์',
                     style:
                         TextStyle(fontSize: 18, fontWeight: FontWeight.w800)),
                 const SizedBox(height: 8),
