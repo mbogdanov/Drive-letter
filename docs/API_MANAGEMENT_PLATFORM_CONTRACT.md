@@ -196,6 +196,17 @@ Create application
  -> return raw secret once
  -> verify through APIKeyManager
  -> revoke/rotate through managed lifecycle
+
+Create and revoke accept an optional caller-stable operation_id. The existing
+JsonManagementStore records a pending intent before the credential-store write,
+then atomically commits metadata, audit, and completed-operation identity.
+Recovery uses the operation ID stored with the credential record. An interrupted
+create is revoked before recovery is acknowledged because its raw secret may
+not have reached the caller; an interrupted revoke is reconciled to the
+credential store's revoked state. Replaying a create operation never re-delivers
+the raw secret, and reusing an operation ID with a different intent is rejected.
+This is local file-backed cross-store recovery, not hosted multi-replica
+durability; that remains dependent on #143.
 ```
 
 ### Request lifecycle
@@ -230,6 +241,14 @@ API request
 ## 10. Reconciled implementation state
 
 The current `main` baseline contains the management registry/service, `/platform/v1` HTTP binding, durable API-key storage, rotation/revocation, and Unified Final Gate binding. API keys are explicitly bound to an entitlement and management creation/rotation fails closed when requested scopes exceed that entitlement. Runtime authorization remains owned by the Resource Control Plane.
+
+The API-key create/revoke recovery extension is implemented in PR #219, stacked on
+PR #206: operation identity is persisted with the credential record; the existing
+management store journals intent and commits metadata/audit atomically; startup
+recovery reconciles interrupted transitions. The management JSON and credential
+JSON files are still local persistence adapters. No hosted durability, multi-
+replica consistency, backup/restore, or production key recovery is claimed until
+#143 is accepted with owner-approved staging evidence.
 
 ## 11. Remaining production boundary
 
