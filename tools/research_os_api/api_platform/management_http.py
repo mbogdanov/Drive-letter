@@ -84,7 +84,7 @@ class ManagementHTTP:
                 if key.get("application_id") != application_id:
                     return 404, {"error": "not_found"}
                 if action == "revoke":
-                    return 200, self.service.revoke_api_key(key_id, actor=actor)
+                    return 200, self.service.revoke_api_key(key_id, actor=actor, operation_id=body.get("operation_id"))
                 return 200, self.service.rotate_api_key(key_id, body, actor=actor)
             return 405, {"error": "method_not_allowed"}
 
