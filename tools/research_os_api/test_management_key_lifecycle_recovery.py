@@ -153,6 +153,26 @@ class ManagementKeyLifecycleRecoveryTests(unittest.TestCase):
             self.service.create_api_key(conflicting, actor="owner-1")
         self.assertEqual(1, len(self.service.key_manager.list("principal-1")))
 
+    def test_revoke_operation_replay_is_idempotent_and_conflicts_are_rejected(self):
+        first = self.service.create_api_key(self._create_payload("create-for-replay"), actor="owner-1")
+        key_id = first["key_id"]
+        revoked = self.service.revoke_api_key(
+            key_id, actor="owner-1", operation_id="stable-revoke-op"
+        )
+        audit_count = len(self.store.audit())
+        replay = self.service.revoke_api_key(
+            key_id, actor="owner-1", operation_id="stable-revoke-op"
+        )
+        self.assertEqual(revoked["key_id"], replay["key_id"])
+        self.assertTrue(replay["operation_replayed"])
+        self.assertEqual(audit_count, len(self.store.audit()))
+
+        second = self.service.create_api_key(self._create_payload("create-second-key"), actor="owner-1")
+        with self.assertRaisesRegex(ValueError, "operation identity conflict"):
+            self.service.revoke_api_key(
+                second["key_id"], actor="owner-1", operation_id="stable-revoke-op"
+            )
+
     def test_failure_before_credential_create_discards_only_uncommitted_intent(self):
         with patch.object(self.service.key_manager, "create", side_effect=RuntimeError("credential store unavailable")):
             with self.assertRaisesRegex(RuntimeError, "credential store unavailable"):
