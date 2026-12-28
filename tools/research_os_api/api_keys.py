@@ -83,6 +83,7 @@ class APIKeyManager:
         scopes: set[str] | frozenset[str],
         *,
         expires_at: datetime | None = None,
+        operation_id: str | None = None,
     ) -> tuple[APIKeyRecord, str]:
         principal_id = principal_id.strip()
         if not principal_id:
@@ -101,6 +102,8 @@ class APIKeyManager:
             frozenset(scopes),
             created,
             expires_at,
+            None,
+            operation_id,
         )
         self._store.put(stored)
         return APIKeyRecord.from_stored(stored), raw
