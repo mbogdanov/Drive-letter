@@ -370,6 +370,8 @@ class ManagementService:
             "expires_at": expires_at.isoformat() if expires_at else None,
             "actor": actor,
         }
+        if operation_id in self.store.pending_key_lifecycles():
+            self._recover_pending_key_lifecycles()
         completed = self.store.completed_key_lifecycle(operation_id)
         if completed is not None:
             if completed.get("intent") != _jsonable(intent):
@@ -404,12 +406,14 @@ class ManagementService:
     ) -> dict[str, Any]:
         current_payload = self.get("api_keys", key_id)
         current = _decode("api_keys", current_payload)
-        if current.revoked_at is not None:
-            return _jsonable(asdict(current))
         operation_id = str(operation_id or secrets.token_hex(16)).strip()
         if not operation_id or len(operation_id) > 128:
             raise ValueError("key lifecycle operation_id is invalid")
         principal_id = self.key_manager.get(key_id).principal_id
+        if operation_id in self.store.pending_key_lifecycles():
+            self._recover_pending_key_lifecycles()
+            current_payload = self.get("api_keys", key_id)
+            current = _decode("api_keys", current_payload)
         completed = self.store.completed_key_lifecycle(operation_id)
         if completed is not None:
             prior = completed.get("intent") or {}
@@ -423,6 +427,8 @@ class ManagementService:
             replay = dict(completed["metadata"])
             replay["operation_replayed"] = True
             return replay
+        if current.revoked_at is not None:
+            return _jsonable(asdict(current))
         intent = {
             "operation": "revoke", "key_id": key_id,
             "principal_id": principal_id,
