@@ -248,7 +248,7 @@ def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str]) -> di
     raise ProviderError(f"provider request failed: {last_error}")
 
 
-def build_provider(name: str | None = None) -> AIProvider:
+def _build_provider_inner(name: str | None = None) -> AIProvider:
     if os.getenv("RESEARCH_OS_AI_ROUTE", "friend").strip().lower() == "direct-provider":
         raise ProviderError(
             "direct-provider route is disabled; AI execution must enter the canonical Friend Resource Control boundary"
@@ -319,3 +319,12 @@ def build_provider(name: str | None = None) -> AIProvider:
             default_model=_env_or_default("RESEARCH_OS_GEMINI_MODEL", "gemini-2.5-flash"),
         )
     raise ProviderError(f"unsupported provider: {selected}")
+
+
+def build_provider(name: str | None = None) -> AIProvider:
+    inner = _build_provider_inner(name)
+    if (os.getenv("RESEARCH_OS_CENTRAL_AI", "1").strip().lower()
+            in {"0", "false", "off", "no"}):
+        return inner
+    from central_ai import CentralAIProvider
+    return CentralAIProvider(inner)
