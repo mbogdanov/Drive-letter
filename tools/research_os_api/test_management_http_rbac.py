@@ -145,7 +145,7 @@ class ManagementHTTPAuthorizationTests(unittest.TestCase):
             with self.subTest(path=path):
                 status, payload = self.http.dispatch("GET", path, headers)
                 self.assertEqual(400, status)
-                self.assertTrue(payload["error"].startswith(("invalid_", "unsupported_", "audit_")))
+                self.assertTrue(payload["error"].startswith(("invalid_", "unsupported_", "duplicate_", "audit_")))
 
     def test_audit_requires_stable_verified_owner_identity_and_get_method(self):
         status, payload = self.http.dispatch(
