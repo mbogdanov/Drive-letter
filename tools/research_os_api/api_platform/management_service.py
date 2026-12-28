@@ -483,7 +483,9 @@ class ManagementService:
             if operation == "revoke":
                 key_id = str(intent.get("key_id") or "")
                 record = self.key_manager.get(key_id) if key_id else None
-                if record is None or record.revoked_at is None:
+                if record is None:
+                    raise RuntimeError("cannot recover API-key revoke without credential record")
+                if record.revoked_at is None:
                     self.store.discard_key_lifecycle(operation_id)
                     continue
                 metadata_payload = self.store.get("api_keys", key_id) or intent.get("metadata")
