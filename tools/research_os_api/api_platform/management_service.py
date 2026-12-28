@@ -409,18 +409,25 @@ class ManagementService:
         operation_id = str(operation_id or secrets.token_hex(16)).strip()
         if not operation_id or len(operation_id) > 128:
             raise ValueError("key lifecycle operation_id is invalid")
-        intent = {
-            "operation": "revoke", "key_id": key_id,
-            "principal_id": self.key_manager.get(key_id).principal_id,
-            "metadata": _jsonable(asdict(current)), "actor": actor,
-        }
+        principal_id = self.key_manager.get(key_id).principal_id
         completed = self.store.completed_key_lifecycle(operation_id)
         if completed is not None:
-            if completed.get("intent") != _jsonable(intent):
+            prior = completed.get("intent") or {}
+            if (
+                prior.get("operation") != "revoke"
+                or prior.get("key_id") != key_id
+                or prior.get("principal_id") != principal_id
+                or prior.get("actor") != actor
+            ):
                 raise ValueError("key lifecycle operation identity conflict")
             replay = dict(completed["metadata"])
             replay["operation_replayed"] = True
             return replay
+        intent = {
+            "operation": "revoke", "key_id": key_id,
+            "principal_id": principal_id,
+            "metadata": _jsonable(asdict(current)), "actor": actor,
+        }
 
         self.store.begin_key_lifecycle(operation_id, intent)
         try:
@@ -488,14 +495,6 @@ class ManagementService:
 
             raise RuntimeError("unknown API-key lifecycle recovery operation")
         self._load()
-
-    def revoke_api_key(self, key_id: str, *, actor: str = "system") -> dict[str, Any]:
-        record = self.key_manager.revoke(key_id)
-        current = _decode("api_keys", self.get("api_keys", key_id))
-        updated = replace(current, revoked_at=record.revoked_at)
-        self._replace_and_validate("api_keys", key_id, updated)
-        result = self._persist("api_keys", updated, actor=actor, action="revoke")
-        return result
 
     @staticmethod
     def _api_key_metadata(record: Any, application_id: str, scopes: frozenset[str], entitlement_id: str) -> APIKey:
