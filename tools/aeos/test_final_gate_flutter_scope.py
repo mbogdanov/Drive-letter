@@ -47,16 +47,16 @@ class FinalGateFlutterScopeTests(unittest.TestCase):
         self.assertNotIn("outputs.run_flutter == 'true'", header)
 
     def test_apple_validation_runs_only_for_explicitly_relevant_scope(self):
-        start = self.research_gate.index("  apple-quality:\\n")
-        end = self.research_gate.index("  gate:\\n", start)
+        start = self.research_gate.index("  apple-quality:\n")
+        end = self.research_gate.index("  gate:\n", start)
         apple_job = self.research_gate[start:end]
-        header = apple_job.split("    steps:\\n", 1)[0]
+        header = apple_job.split("    steps:\n", 1)[0]
         self.assertIn("needs: [python-quality, detect-apple-scope]", header)
         self.assertIn("needs.detect-apple-scope.result == 'success'", header)
         self.assertIn("needs.detect-apple-scope.outputs.run_apple == 'true'", header)
         self.assertIn("needs.python-quality.result == 'success'", header)
 
-        gate_start = self.research_gate.index("  gate:\\n")
+        gate_start = self.research_gate.index("  gate:\n")
         gate = self.research_gate[gate_start:]
         self.assertIn('apple_scope="${{ needs.detect-apple-scope.outputs.run_apple }}"', gate)
         self.assertIn('apple_result="${{ needs.apple-quality.result }}"', gate)
