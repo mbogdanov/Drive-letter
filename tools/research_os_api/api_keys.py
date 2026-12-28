@@ -75,13 +75,14 @@ class APIKeyManager:
             path = os.getenv("RESEARCH_OS_API_KEY_STORE")
             self._store = JsonAPIKeyStore(path) if path else InMemoryAPIKeyStore()
 
-    def create(
+    def prepare(
         self,
         principal_id: str,
         scopes: set[str] | frozenset[str],
         *,
         expires_at: datetime | None = None,
-    ) -> tuple[APIKeyRecord, str]:
+    ) -> tuple[StoredAPIKey, str]:
+        """Generate a credential without publishing it to the canonical store."""
         principal_id = principal_id.strip()
         if not principal_id:
             raise APIKeyError("principal_id is required")
@@ -100,7 +101,20 @@ class APIKeyManager:
             created,
             expires_at,
         )
-        self._store.put(stored)
+        return stored, raw
+
+    def persist(self, record: StoredAPIKey) -> None:
+        self._store.put(record)
+
+    def create(
+        self,
+        principal_id: str,
+        scopes: set[str] | frozenset[str],
+        *,
+        expires_at: datetime | None = None,
+    ) -> tuple[APIKeyRecord, str]:
+        stored, raw = self.prepare(principal_id, scopes, expires_at=expires_at)
+        self.persist(stored)
         return APIKeyRecord.from_stored(stored), raw
 
     def verify(

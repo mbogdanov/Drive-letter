@@ -135,6 +135,10 @@ class JsonManagementStore:
         actor: str,
         action: str,
         outcome: str = "success",
+        clear_pending: str | None = None,
+        operation_id: str | None = None,
+        operation_identity: dict[str, Any] | None = None,
+        operation_key_id: str | None = None,
     ) -> None:
         """Persist a metadata mutation and its audit event in one atomic file replace."""
         with self._lock:
@@ -148,6 +152,14 @@ class JsonManagementStore:
                 "outcome": outcome,
                 "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
             })
+            if clear_pending:
+                state.setdefault("pending_api_key_operations", {}).pop(clear_pending, None)
+            if operation_id:
+                state.setdefault("api_key_operations", {})[operation_id] = {
+                    "kind": action,
+                    "identity": operation_identity,
+                    "key_id": operation_key_id,
+                }
             self._write(state)
 
     def list(self, resource: str) -> list[dict[str, Any]]:
@@ -171,6 +183,46 @@ class JsonManagementStore:
         with self._lock:
             return list(self._read().get("audit", []))
 
+    def pending_api_key_operations(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return dict(self._read().get("pending_api_key_operations", {}))
+
+    def completed_api_key_operation(self, operation_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return (self._read().get("api_key_operations", {}) or {}).get(operation_id)
+
+    def put_pending_api_key_operation(self, operation_key: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            state = self._read()
+            state.setdefault("pending_api_key_operations", {})[operation_key] = _jsonable(payload)
+            self._write(state)
+
+    def discard_pending_api_key_operation(self, operation_key: str) -> None:
+        with self._lock:
+            state = self._read()
+            pending = state.get("pending_api_key_operations", {})
+            if operation_key in pending:
+                del pending[operation_key]
+                self._write(state)
+
+    def commit_api_key_operation(
+        self,
+        operation_key: str,
+        *,
+        key_id: str,
+        metadata: dict[str, Any],
+        actor: str,
+        action: str,
+        operation_id: str | None = None,
+        identity: dict[str, Any] | None = None,
+    ) -> None:
+        """Atomically commit API-key metadata/audit and clear its pending journal."""
+        self.put_with_audit(
+            "api_keys", key_id, metadata, actor=actor, action=action, outcome="success",
+            clear_pending=operation_key, operation_id=operation_id,
+            operation_identity=identity, operation_key_id=key_id,
+        )
+
 
 class ManagementService:
     """CRUD/lifecycle facade over the canonical management registry."""
@@ -178,9 +230,10 @@ class ManagementService:
     def __init__(self, store: JsonManagementStore) -> None:
         self.store = store
         self.registry = ManagementRegistry()
-        self._load()
         key_path = Path(os.getenv("RESEARCH_OS_API_KEY_STORE", str(self.store.path.with_name("api_keys.json"))))
         self.key_manager = APIKeyManager(JsonAPIKeyStore(key_path))
+        self._recover_api_key_operations()
+        self._load()
 
     @classmethod
     def from_env(cls) -> "ManagementService":
@@ -229,6 +282,81 @@ class ManagementService:
             raise
         return payload
 
+    def _recover_api_key_operations(self) -> None:
+        """Converge interrupted API-key metadata to the canonical credential store."""
+        pending_operations = self.store.pending_api_key_operations()
+        for operation_key, pending in pending_operations.items():
+            if not isinstance(pending, dict):
+                self.store.discard_pending_api_key_operation(operation_key)
+                continue
+            kind = pending.get("kind")
+            key_id = pending.get("key_id")
+            metadata = dict(pending.get("metadata") or {})
+            actor = str(pending.get("actor") or "system")
+            try:
+                record = self.key_manager.get(key_id) if isinstance(key_id, str) and key_id else None
+            except Exception:
+                record = None
+            if kind == "create":
+                if record is None:
+                    # No credential reached the canonical store; nothing is active.
+                    self.store.discard_pending_api_key_operation(operation_key)
+                    continue
+                # An interrupted create never returned a raw secret. Revoke the
+                # orphan credential before recording metadata so it fails closed.
+                if record.revoked_at is None:
+                    record = self.key_manager.revoke(key_id)
+                metadata["revoked_at"] = record.revoked_at.isoformat() if record.revoked_at else None
+                self.store.commit_api_key_operation(
+                    operation_key, key_id=key_id, metadata=metadata, actor=actor,
+                    action="create", operation_id=None, identity=None,
+                )
+            elif kind == "revoke":
+                if record is not None and record.revoked_at is None:
+                    target = pending.get("revoked_at")
+                    try:
+                        revoked_at = datetime.fromisoformat(target) if isinstance(target, str) and target else None
+                    except ValueError:
+                        revoked_at = None
+                    record = self.key_manager.revoke(key_id, now=revoked_at)
+                if record is not None and record.revoked_at is not None:
+                    metadata["revoked_at"] = record.revoked_at.isoformat()
+                elif isinstance(pending.get("revoked_at"), str):
+                    metadata["revoked_at"] = pending["revoked_at"]
+                if record is not None or self.store.get("api_keys", key_id) is not None:
+                    self.store.commit_api_key_operation(
+                        operation_key, key_id=key_id, metadata=metadata, actor=actor,
+                        action="revoke", operation_id=pending.get("operation_id"),
+                        identity=pending.get("identity"),
+                    )
+                else:
+                    self.store.discard_pending_api_key_operation(operation_key)
+            else:
+                self.store.discard_pending_api_key_operation(operation_key)
+
+    def _existing_operation(self, operation_id: str, identity: dict[str, Any]) -> dict[str, Any] | None:
+        completed = self.store.completed_api_key_operation(operation_id)
+        if completed is not None:
+            if completed.get("kind") != identity.get("kind") or completed.get("identity") != identity:
+                raise ValueError("operation identity conflict")
+            existing = self.store.get("api_keys", completed.get("key_id"))
+            if existing is None:
+                raise ValueError("operation metadata is missing")
+            result = dict(existing)
+            result["idempotent_replay"] = True
+            return result
+        pending = self.store.pending_api_key_operations().get(operation_id)
+        if pending is not None:
+            if pending.get("kind") != identity.get("kind") or pending.get("identity") != identity:
+                raise ValueError("operation identity conflict")
+            self._recover_api_key_operations()
+            existing = self.store.get("api_keys", pending.get("key_id"))
+            if existing is not None:
+                result = dict(existing)
+                result["idempotent_replay"] = True
+                return result
+        return None
+
     def create_api_key(self, payload: dict[str, Any], *, actor: str = "system") -> dict[str, Any]:
         application_id = str(payload.get("application_id", "")).strip()
         principal_id = str(payload.get("principal_id", "")).strip()
@@ -249,20 +377,87 @@ class ManagementService:
             raise ValueError("raw_secret is server-generated")
         expires = payload.get("expires_at")
         expires_at = datetime.fromisoformat(expires) if isinstance(expires, str) and expires else None
-        record, secret = self.key_manager.create(principal_id, set(scopes), expires_at=expires_at)
-        obj = APIKey(record.key_id, application_id, record.fingerprint, tuple(sorted(scopes)), record.created_at, record.expires_at, record.revoked_at, entitlement_id)
-        self._add_typed("api_keys", obj)
-        result = self._persist("api_keys", obj, actor=actor, action="create")
+        operation_id = str(payload.get("operation_id") or payload.get("request_id") or "").strip() or None
+        identity = {
+            "kind": "create", "application_id": application_id, "principal_id": principal_id,
+            "entitlement_id": entitlement_id, "scopes": sorted(scopes),
+            "expires_at": expires_at.isoformat() if expires_at else None, "actor": actor,
+        }
+        if operation_id:
+            replay = self._existing_operation(operation_id, identity)
+            if replay is not None:
+                return replay
+        stored, secret = self.key_manager.prepare(principal_id, set(scopes), expires_at=expires_at)
+        obj = APIKey(stored.key_id, application_id, stored.fingerprint, tuple(sorted(scopes)), stored.created_at, stored.expires_at, stored.revoked_at, entitlement_id)
+        metadata = _jsonable(asdict(obj))
+        operation_key = operation_id or ("create:" + uuid.uuid4().hex)
+        self.store.put_pending_api_key_operation(operation_key, {
+            "kind": "create", "identity": identity, "key_id": stored.key_id,
+            "metadata": metadata, "actor": actor, "operation_id": operation_id,
+        })
+        try:
+            self.key_manager.persist(stored)
+        except Exception:
+            try:
+                self.store.discard_pending_api_key_operation(operation_key)
+            except Exception:
+                pass
+            raise
+        try:
+            self._add_typed("api_keys", obj)
+            self.store.commit_api_key_operation(
+                operation_key, key_id=stored.key_id, metadata=metadata, actor=actor,
+                action="create", operation_id=operation_id, identity=identity,
+            )
+        except Exception:
+            # The credential must not remain active without matching metadata/audit.
+            try:
+                self.key_manager.revoke(stored.key_id)
+            except Exception:
+                pass
+            self._load()
+            raise
+        result = dict(metadata)
         result["raw_secret"] = secret
         return result
 
-    def revoke_api_key(self, key_id: str, *, actor: str = "system") -> dict[str, Any]:
-        record = self.key_manager.revoke(key_id)
+    def revoke_api_key(
+        self, key_id: str, payload: dict[str, Any] | None = None, *,
+        actor: str = "system", operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(payload, dict) and operation_id is None:
+            operation_id = str(payload.get("operation_id") or payload.get("request_id") or "").strip() or None
+        elif payload is not None and operation_id is None:
+            operation_id = str(payload).strip() or None
+        identity = {"kind": "revoke", "key_id": key_id, "actor": actor}
+        if operation_id:
+            replay = self._existing_operation(operation_id, identity)
+            if replay is not None:
+                return replay
         current = _decode("api_keys", self.get("api_keys", key_id))
+        record = self.key_manager.get(key_id)
+        revoked_at = record.revoked_at or datetime.now(timezone.utc)
+        updated = replace(current, revoked_at=revoked_at)
+        operation_key = operation_id or ("revoke:" + uuid.uuid4().hex)
+        metadata = _jsonable(asdict(updated))
+        self.store.put_pending_api_key_operation(operation_key, {
+            "kind": "revoke", "identity": identity, "key_id": key_id,
+            "metadata": metadata, "actor": actor, "operation_id": operation_id,
+            "revoked_at": revoked_at.isoformat(),
+        })
+        record = self.key_manager.revoke(key_id, now=revoked_at)
         updated = replace(current, revoked_at=record.revoked_at)
-        self._replace_and_validate("api_keys", key_id, updated)
-        result = self._persist("api_keys", updated, actor=actor, action="revoke")
-        return result
+        metadata = _jsonable(asdict(updated))
+        try:
+            self._replace_and_validate("api_keys", key_id, updated)
+            self.store.commit_api_key_operation(
+                operation_key, key_id=key_id, metadata=metadata, actor=actor,
+                action="revoke", operation_id=operation_id, identity=identity,
+            )
+        except Exception:
+            self._load()
+            raise
+        return metadata
 
     def rotate_api_key(self, key_id: str, payload: dict[str, Any], *, actor: str = "system") -> dict[str, Any]:
         current = _decode("api_keys", self.get("api_keys", key_id))
