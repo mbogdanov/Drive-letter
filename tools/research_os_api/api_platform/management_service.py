@@ -194,6 +194,66 @@ class JsonManagementStore:
         with self._lock:
             return dict(self._read().get("pending_key_rotations", {}))
 
+    def begin_key_lifecycle(self, operation_id: str, intent: dict[str, Any]) -> None:
+        if not operation_id.strip() or len(operation_id) > 128:
+            raise ValueError("key lifecycle operation_id is invalid")
+        with self._lock:
+            state = self._read()
+            completed = state.setdefault("completed_key_lifecycles", {}).get(operation_id)
+            if completed is not None:
+                if completed.get("intent") != _jsonable(intent):
+                    raise ValueError("key lifecycle operation identity conflict")
+                return
+            pending = state.setdefault("pending_key_lifecycles", {})
+            existing = pending.get(operation_id)
+            if existing is not None and existing != _jsonable(intent):
+                raise ValueError("key lifecycle operation identity conflict")
+            pending[operation_id] = _jsonable(intent)
+            self._write(state)
+
+    def commit_key_lifecycle(
+        self, operation_id: str, payload: dict[str, Any], *,
+        actor: str, action: str, outcome: str = "success",
+    ) -> None:
+        """Atomically commit API-key metadata/audit and complete its journal."""
+        with self._lock:
+            state = self._read()
+            pending = state.setdefault("pending_key_lifecycles", {})
+            intent = pending.get(operation_id)
+            if intent is None:
+                completed = state.setdefault("completed_key_lifecycles", {}).get(operation_id)
+                if completed is not None and completed.get("metadata") == _jsonable(payload):
+                    return
+                raise KeyError("pending key lifecycle operation not found")
+            key_id = str(payload["key_id"])
+            state.setdefault("resources", {}).setdefault("api_keys", {})[key_id] = _jsonable(payload)
+            timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+            state.setdefault("audit", []).append({
+                "actor": actor, "resource": "api_keys", "identifier": key_id,
+                "action": action, "outcome": outcome, "timestamp": timestamp,
+            })
+            state.setdefault("completed_key_lifecycles", {})[operation_id] = {
+                "intent": intent, "metadata": _jsonable(payload), "actor": actor,
+                "action": action, "outcome": outcome, "timestamp": timestamp,
+            }
+            pending.pop(operation_id, None)
+            self._write(state)
+
+    def pending_key_lifecycles(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return dict(self._read().get("pending_key_lifecycles", {}))
+
+    def completed_key_lifecycle(self, operation_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._read().get("completed_key_lifecycles", {}).get(operation_id)
+
+    def discard_key_lifecycle(self, operation_id: str) -> None:
+        with self._lock:
+            state = self._read()
+            state.setdefault("pending_key_lifecycles", {}).pop(operation_id, None)
+            self._write(state)
+
+
     def discard_key_rotation(self, operation_id: str) -> None:
         with self._lock:
             state = self._read()
@@ -232,6 +292,7 @@ class ManagementService:
         key_path = Path(os.getenv("RESEARCH_OS_API_KEY_STORE", str(self.store.path.with_name("api_keys.json"))))
         self.key_manager = APIKeyManager(JsonAPIKeyStore(key_path))
         self._recover_pending_key_rotations()
+        self._recover_pending_key_lifecycles()
 
     @classmethod
     def from_env(cls) -> "ManagementService":
@@ -295,25 +356,153 @@ class ManagementService:
         application = _decode("applications", self.get("applications", application_id))
         if application.application_id != application_id:
             raise ValueError("application mismatch")
-        raw = payload.get("raw_secret")
-        if raw is not None:
+        if payload.get("raw_secret") is not None:
             raise ValueError("raw_secret is server-generated")
         expires = payload.get("expires_at")
         expires_at = datetime.fromisoformat(expires) if isinstance(expires, str) and expires else None
-        record, secret = self.key_manager.create(principal_id, set(scopes), expires_at=expires_at)
-        obj = APIKey(record.key_id, application_id, record.fingerprint, tuple(sorted(scopes)), record.created_at, record.expires_at, record.revoked_at, entitlement_id)
-        self._add_typed("api_keys", obj)
-        result = self._persist("api_keys", obj, actor=actor, action="create")
+        operation_id = str(payload.get("operation_id") or secrets.token_hex(16)).strip()
+        if not operation_id or len(operation_id) > 128:
+            raise ValueError("key lifecycle operation_id is invalid")
+        intent = {
+            "operation": "create", "principal_id": principal_id,
+            "application_id": application_id, "scopes": sorted(scopes),
+            "entitlement_id": entitlement_id,
+            "expires_at": expires_at.isoformat() if expires_at else None,
+            "actor": actor,
+        }
+        if operation_id in self.store.pending_key_lifecycles():
+            self._recover_pending_key_lifecycles()
+        completed = self.store.completed_key_lifecycle(operation_id)
+        if completed is not None:
+            if completed.get("intent") != _jsonable(intent):
+                raise ValueError("key lifecycle operation identity conflict")
+            replay = dict(completed["metadata"])
+            replay["operation_replayed"] = True
+            replay["secret_delivery"] = "unavailable_on_replay"
+            return replay
+
+        self.store.begin_key_lifecycle(operation_id, intent)
+        try:
+            record, secret = self.key_manager.create(
+                principal_id, set(scopes), expires_at=expires_at,
+                operation_id=operation_id,
+            )
+            obj = self._api_key_metadata(record, application_id, scopes, entitlement_id)
+            self._add_typed("api_keys", obj)
+            result = _jsonable(asdict(obj))
+            self.store.commit_key_lifecycle(
+                operation_id, result, actor=actor, action="create",
+            )
+        except Exception:
+            self._recover_pending_key_lifecycles()
+            raise
+        self._load()
         result["raw_secret"] = secret
         return result
 
-    def revoke_api_key(self, key_id: str, *, actor: str = "system") -> dict[str, Any]:
-        record = self.key_manager.revoke(key_id)
-        current = _decode("api_keys", self.get("api_keys", key_id))
-        updated = replace(current, revoked_at=record.revoked_at)
-        self._replace_and_validate("api_keys", key_id, updated)
-        result = self._persist("api_keys", updated, actor=actor, action="revoke")
+    def revoke_api_key(
+        self, key_id: str, *, actor: str = "system",
+        operation_id: str | None = None,
+    ) -> dict[str, Any]:
+        current_payload = self.get("api_keys", key_id)
+        current = _decode("api_keys", current_payload)
+        operation_id = str(operation_id or secrets.token_hex(16)).strip()
+        if not operation_id or len(operation_id) > 128:
+            raise ValueError("key lifecycle operation_id is invalid")
+        principal_id = self.key_manager.get(key_id).principal_id
+        if operation_id in self.store.pending_key_lifecycles():
+            self._recover_pending_key_lifecycles()
+            current_payload = self.get("api_keys", key_id)
+            current = _decode("api_keys", current_payload)
+        completed = self.store.completed_key_lifecycle(operation_id)
+        if completed is not None:
+            prior = completed.get("intent") or {}
+            if (
+                prior.get("operation") != "revoke"
+                or prior.get("key_id") != key_id
+                or prior.get("principal_id") != principal_id
+                or prior.get("actor") != actor
+            ):
+                raise ValueError("key lifecycle operation identity conflict")
+            replay = dict(completed["metadata"])
+            replay["operation_replayed"] = True
+            return replay
+        if current.revoked_at is not None:
+            return _jsonable(asdict(current))
+        intent = {
+            "operation": "revoke", "key_id": key_id,
+            "principal_id": principal_id,
+            "metadata": _jsonable(asdict(current)), "actor": actor,
+        }
+
+        self.store.begin_key_lifecycle(operation_id, intent)
+        try:
+            record = self.key_manager.revoke(key_id, operation_id=operation_id)
+            updated = replace(current, revoked_at=record.revoked_at)
+            result = _jsonable(asdict(updated))
+            self.store.commit_key_lifecycle(
+                operation_id, result, actor=actor, action="revoke",
+            )
+        except Exception:
+            self._recover_pending_key_lifecycles()
+            raise
+        self._load()
         return result
+
+    def _recover_pending_key_lifecycles(self) -> None:
+        """Reconcile interrupted API-key create/revoke across the two canonical stores."""
+        for operation_id, intent in self.store.pending_key_lifecycles().items():
+            operation = str(intent.get("operation") or "")
+            actor = str(intent.get("actor") or "recovery")
+            if operation == "create":
+                principal_id = str(intent.get("principal_id") or "")
+                matches = [
+                    item for item in self.key_manager.list(principal_id)
+                    if item.operation_id in {operation_id, operation_id + ":recovery"}
+                ]
+                if not matches:
+                    self.store.discard_key_lifecycle(operation_id)
+                    continue
+                if len(matches) != 1:
+                    raise RuntimeError("ambiguous API-key create recovery identity")
+                record = matches[0]
+                if record.revoked_at is None:
+                    record = self.key_manager.revoke(
+                        record.key_id, operation_id=operation_id + ":recovery",
+                    )
+                metadata = self._api_key_metadata(
+                    record, str(intent["application_id"]),
+                    frozenset(intent["scopes"]), str(intent["entitlement_id"]),
+                )
+                self.store.commit_key_lifecycle(
+                    operation_id, _jsonable(asdict(metadata)), actor=actor,
+                    action="create_recovered_revoked", outcome="recovered",
+                )
+                continue
+
+            if operation == "revoke":
+                key_id = str(intent.get("key_id") or "")
+                record = self.key_manager.get(key_id) if key_id else None
+                if record is None:
+                    raise RuntimeError("cannot recover API-key revoke without credential record")
+                if record.revoked_at is None:
+                    self.store.discard_key_lifecycle(operation_id)
+                    continue
+                metadata_payload = self.store.get("api_keys", key_id) or intent.get("metadata")
+                if not isinstance(metadata_payload, dict):
+                    raise RuntimeError("cannot recover API-key revoke without metadata")
+                metadata = replace(
+                    _decode("api_keys", metadata_payload),
+                    revoked_at=record.revoked_at,
+                )
+                self.store.commit_key_lifecycle(
+                    operation_id, _jsonable(asdict(metadata)), actor=actor,
+                    action="revoke_recovered", outcome="recovered",
+                )
+                continue
+
+            raise RuntimeError("unknown API-key lifecycle recovery operation")
+        self._load()
 
     @staticmethod
     def _api_key_metadata(record: Any, application_id: str, scopes: frozenset[str], entitlement_id: str) -> APIKey:
