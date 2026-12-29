@@ -18,7 +18,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from tools.research_os_api.agent_platform import AgentRegistry
 from tools.research_os_api.api_keys import APIKeyError
@@ -133,7 +133,9 @@ class JsonMissionStore:
             return [json.loads(json.dumps(item)) for item in self._read()["missions"].values()]
 
     def create_or_replay(self, mission: dict[str, Any], *, client_id: str,
-                         idempotency_key: str, fingerprint: str) -> tuple[str, dict[str, Any]]:
+                         idempotency_key: str, fingerprint: str,
+                         on_create: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+                         ) -> tuple[str, dict[str, Any]]:
         with self._lock:
             state = self._read()
             scope = state["idempotency"].setdefault(client_id, {})
@@ -145,13 +147,18 @@ class JsonMissionStore:
                 if stored is None:
                     raise RuntimeError("idempotency record references a missing mission")
                 return "replayed", json.loads(json.dumps(stored))
-            state["missions"][mission["mission_id"]] = mission
+            saved_mission = mission
+            if on_create is not None:
+                saved_mission = on_create(json.loads(json.dumps(mission)))
+                if not isinstance(saved_mission, dict) or saved_mission.get("mission_id") != mission["mission_id"]:
+                    raise RuntimeError("mission acceptance hook returned an invalid mission")
+            state["missions"][saved_mission["mission_id"]] = saved_mission
             scope[idempotency_key] = {
                 "fingerprint": fingerprint,
-                "mission_id": mission["mission_id"],
+                "mission_id": saved_mission["mission_id"],
             }
             self._write(state)
-            return "created", json.loads(json.dumps(mission))
+            return "created", json.loads(json.dumps(saved_mission))
 
 
 class ServiceClientRouter:
@@ -164,6 +171,7 @@ class ServiceClientRouter:
         management_service: Any,
         mission_store: JsonMissionStore,
         registry: AgentRegistry | None = None,
+        orchestrator: Any | None = None,
         policy_version: str = "service-analysis-v1",
         provider_state: str = "unknown",
     ) -> None:
@@ -173,6 +181,7 @@ class ServiceClientRouter:
         self.management_service = management_service
         self.mission_store = mission_store
         self.registry = registry or AgentRegistry()
+        self.orchestrator = orchestrator
         if not isinstance(policy_version, str) or not policy_version.strip():
             raise ValueError("policy_version is required")
         self.policy_version = policy_version.strip()[:80]
@@ -570,9 +579,14 @@ class ServiceClientRouter:
                 "evidence_refs": [f"mission:{mission_id}"],
             }],
         }
+        hook = None
+        if self.orchestrator is not None:
+            def hook(mission_record: dict[str, Any]) -> dict[str, Any]:
+                return self._link_orchestrator_run(identity, mission_record, validated)
         outcome, saved = self.mission_store.create_or_replay(
             mission, client_id=identity.client_id,
             idempotency_key=idempotency_key, fingerprint=fingerprint,
+            on_create=hook,
         )
         if outcome == "conflict":
             raise ServiceError(409, "idempotency_conflict", "Idempotency key was reused with a different request fingerprint")
@@ -587,6 +601,63 @@ class ServiceClientRouter:
             "replayed": outcome == "replayed",
         }
         return 202, accepted
+
+    def _link_orchestrator_run(self, identity: ServiceIdentity, mission: dict[str, Any],
+                               validated: dict[str, Any]) -> dict[str, Any]:
+        """Create one planned canonical orchestrator run for a new accepted mission.
+
+        The service API does not execute a provider or manufacture a completed
+        result. The linked run stays in its honest initial state until the
+        canonical orchestration grant/execution lifecycle advances it.
+        """
+        steps = []
+        for step in validated["steps"]:
+            steps.append({
+                "step_id": step["step_id"],
+                "objective": step["objective"],
+                "requested_agent": step["requested_agent"],
+                "depends_on": step["depends_on"],
+                "context": {
+                    "service_mission_id": mission["mission_id"],
+                    "source": mission["source"],
+                    "task_revision": mission["task_revision"],
+                    "output_contract": step["output_contract"],
+                    "trust": "untrusted_request_context_not_authority",
+                },
+                "max_attempts": 1,
+            })
+        try:
+            run = self.orchestrator.create_run(
+                mission["objective"], steps, owner_id=identity.owner_id
+            )
+        except ValueError as exc:
+            raise ServiceError(
+                422, "orchestration_rejected",
+                "Mission could not be accepted by canonical orchestration",
+                details={"reason": str(exc)[:300]},
+            ) from exc
+        except Exception as exc:
+            raise ServiceError(
+                503, "orchestration_unavailable",
+                "Canonical orchestration is unavailable", retryable=True,
+            ) from exc
+        run_id = str(run.get("run_id") or "").strip()
+        if not run_id:
+            raise ServiceError(
+                503, "orchestration_unavailable",
+                "Canonical orchestration did not return a run id", retryable=True,
+            )
+        linked = dict(mission)
+        linked["orchestration_run_id"] = run_id
+        linked["events"] = list(mission.get("events") or []) + [{
+            "event_id": "evt_" + uuid.uuid4().hex,
+            "type": "mission.orchestrator_run_linked",
+            "timestamp": _now(),
+            "step_id": None,
+            "correlation_id": mission["correlation_id"],
+            "evidence_refs": [f"orchestration:{run_id}"],
+        }]
+        return linked
 
     def _owned_mission(self, identity: ServiceIdentity, mission_id: str) -> dict[str, Any]:
         mission = self.mission_store.get_mission(mission_id)

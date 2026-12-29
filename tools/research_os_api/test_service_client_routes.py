@@ -2,10 +2,18 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+_PROJECT_ROOT = str(Path(__file__).resolve().parents[2])
+for _entry in (_PROJECT_ROOT, _TOOLS_DIR):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+from tools.research_os_api.agent_orchestrator import AgentOrchestrator
 from tools.research_os_api.agent_platform import AgentRegistry
 from tools.research_os_api.api_platform.management_service import JsonManagementStore, ManagementService
 from tools.research_os_api.service_client.routes import JsonMissionStore, ServiceClientRouter
@@ -21,11 +29,15 @@ class ServiceClientRoutesTests(unittest.TestCase):
         self.old_key_store = os.environ.get("RESEARCH_OS_API_KEY_STORE")
         os.environ["RESEARCH_OS_API_KEY_STORE"] = str(Path(self.temp.name) / "api_keys.json")
         self.service = ManagementService(JsonManagementStore(Path(self.temp.name) / "management.json"))
+        self.orchestrator = AgentOrchestrator(
+            storage_path=Path(self.temp.name) / "orchestrations.json",
+        )
         self.router = ServiceClientRouter(
             key_manager=self.service.key_manager,
             management_service=self.service,
             mission_store=JsonMissionStore(Path(self.temp.name) / "missions.json"),
             registry=AgentRegistry(),
+            orchestrator=self.orchestrator,
             policy_version="policy-2026-12-28",
         )
         self.alpha = self._provision("org-alpha", "proj-alpha", "app-alpha", "principal-alpha",
@@ -222,6 +234,64 @@ class ServiceClientRoutesTests(unittest.TestCase):
         status, hidden = self.router.dispatch("GET", f"/service/v1/analysis/missions/{created[0]}/timeline",
                                               self._headers(self.beta), None)
         self.assertEqual(status, 404)
+
+    def test_accepted_mission_links_one_canonical_run_without_false_completion(self):
+        headers = self._headers(self.alpha)
+        request = self._mission_request()
+        status, first = self.router.dispatch("POST", "/service/v1/analysis/missions", headers, request)
+        self.assertEqual(status, 202)
+        self.assertEqual(first["status"], "accepted")
+        self.assertNotIn("completed", json.dumps(first))
+
+        runs = self.orchestrator.list(owner_id="org-alpha")
+        self.assertEqual(len(runs), 1)
+        run = runs[0]
+        self.assertEqual(run["owner_id"], "org-alpha")
+        self.assertEqual(run["objective"], request["objective"])
+        self.assertEqual(run["status"], "planned")
+        self.assertEqual([step["step_id"] for step in run["steps"]], ["step-one"])
+        self.assertEqual(run["steps"][0]["status"], "planned")
+        self.assertNotIn("completed", json.dumps(run))
+
+        status, detail = self.router.dispatch(
+            "GET", f"/service/v1/analysis/missions/{first['mission_id']}", headers, None)
+        self.assertEqual(status, 200)
+        self.assertNotIn("result", detail)
+        self.assertEqual(detail["status"], "accepted")
+        status, timeline = self.router.dispatch(
+            "GET", f"/service/v1/analysis/missions/{first['mission_id']}/timeline", headers, None)
+        self.assertEqual(status, 200)
+        linked = [event for event in timeline["events"] if event["type"] == "mission.orchestrator_run_linked"]
+        self.assertEqual(len(linked), 1)
+        self.assertEqual(linked[0]["evidence_refs"], [f"orchestration:{run['run_id']}"])
+
+        status, replay = self.router.dispatch("POST", "/service/v1/analysis/missions", headers, request)
+        self.assertEqual(status, 202)
+        self.assertEqual(replay["mission_id"], first["mission_id"])
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(len(self.orchestrator.list(owner_id="org-alpha")), 1)
+
+    def test_orchestration_failure_does_not_store_accepted_mission(self):
+        class UnavailableOrchestrator:
+            def create_run(self, *args, **kwargs):
+                raise RuntimeError("orchestrator unavailable")
+
+        router = ServiceClientRouter(
+            key_manager=self.service.key_manager,
+            management_service=self.service,
+            mission_store=JsonMissionStore(Path(self.temp.name) / "failure-missions.json"),
+            registry=AgentRegistry(),
+            orchestrator=UnavailableOrchestrator(),
+            policy_version="policy-2026-12-28",
+        )
+        status, body = router.dispatch(
+            "POST", "/service/v1/analysis/missions", self._headers(self.alpha), self._mission_request())
+        self.assertEqual(status, 503)
+        self.assertEqual(body["error"]["code"], "orchestration_unavailable")
+        status, listing = router.dispatch(
+            "GET", "/service/v1/analysis/missions", self._headers(self.alpha), None)
+        self.assertEqual(status, 200)
+        self.assertEqual(listing["items"], [])
 
     def test_readiness_does_not_claim_live_provider_qualification(self):
         status, body = self.router.dispatch("GET", "/service/v1/agents/readiness", self._headers(self.alpha), None)
